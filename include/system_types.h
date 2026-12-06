@@ -30,8 +30,11 @@ struct SystemState {
   bool pumpOn;
   bool autoMode;
   bool sleepEnabled;
+  bool sleepInProgress;
   int dryThreshold;
   uint32_t lastWateringStopMs;
+  uint32_t lastActivityMs;
+  uint32_t sleepCycleCount;
   SensorData latestSensor;
 };
 

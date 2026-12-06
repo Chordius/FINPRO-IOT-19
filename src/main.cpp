@@ -8,6 +8,7 @@
 
 #include <WiFi.h>
 #include <BlynkSimpleEsp32.h>
+#include <esp_sleep.h>
 
 // ============================================================================
 // Peripherals
@@ -15,33 +16,41 @@
 DHT dht(DHT_PIN, DHT_TYPE);
 
 // ============================================================================
-// FreeRTOS Handles (Modules 1 - 5, 7, 9)
+// FreeRTOS Handles (Modules 1 - 5, 7, 8, 9)
 // ============================================================================
 static QueueHandle_t sensorQueue = nullptr;
 static QueueHandle_t pumpCmdQueue = nullptr;
 static SemaphoreHandle_t stateMutex = nullptr;
 static SemaphoreHandle_t serialMutex = nullptr;
+static SemaphoreHandle_t netSleepAckSem = nullptr;
+static SemaphoreHandle_t netWakeSem = nullptr;
 static TimerHandle_t wateringSafetyTimer = nullptr;
 
 static TaskHandle_t taskSensorHandle = nullptr;
 static TaskHandle_t taskControlHandle = nullptr;
 static TaskHandle_t taskBlynkHandle = nullptr;
+static TaskHandle_t taskPowerHandle = nullptr;
 
 // Shared state (MUST only be accessed while holding stateMutex)
 static SystemState systemState = {
   .pumpOn = false,
   .autoMode = true,
   .sleepEnabled = false,
+  .sleepInProgress = false,
   .dryThreshold = DEFAULT_DRY_THRESHOLD,
   .lastWateringStopMs = 0,
+  .lastActivityMs = 0,
+  .sleepCycleCount = 0,
   .latestSensor = {0, 0, 0.0f, 0.0f, false, 0}
 };
 
 // Tracked exclusively inside TaskBlynkWiFi (Core 0) to sync local state -> Blynk
 static volatile bool syncPumpPending = false;
 static volatile bool syncAutoPending = false;
+static volatile bool syncSleepPending = false;
 static bool lastSyncedPumpOn = false;
 static bool lastSyncedAutoMode = true;
+static bool lastSyncedSleepEnabled = false;
 
 // ============================================================================
 // Helper Functions
@@ -101,6 +110,25 @@ static bool hasBlynkCredentials() {
          (strcmp(BLYNK_TEMPLATE_ID, "YOUR_TEMPLATE_ID") != 0);
 }
 
+static const char *wakeupCauseToString(esp_sleep_wakeup_cause_t cause) {
+  switch (cause) {
+    case ESP_SLEEP_WAKEUP_TIMER:
+      return "TIMER";
+    case ESP_SLEEP_WAKEUP_UNDEFINED:
+      return "UNDEFINED";
+    default:
+      return "OTHER";
+  }
+}
+
+static void recordUserActivity() {
+  if (stateMutex != nullptr &&
+      xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+    systemState.lastActivityMs = millis();
+    xSemaphoreGive(stateMutex);
+  }
+}
+
 // ============================================================================
 // Module 5: Software Timer Callback (Max Watering Duration Safety Cutoff)
 // ============================================================================
@@ -132,6 +160,7 @@ BLYNK_CONNECTED() {
 
 BLYNK_WRITE(VPIN_PUMP_SWITCH) {
   int val = param.asInt();
+  recordUserActivity();
   safeLogf("[Blynk] V3 Pump Switch -> %s\n", val ? "ON" : "OFF");
   sendPumpCommand(val != 0 ? CMD_MANUAL_START : CMD_MANUAL_STOP, pdMS_TO_TICKS(50));
 }
@@ -140,6 +169,7 @@ BLYNK_WRITE(VPIN_AUTO_MODE) {
   bool newAuto = (param.asInt() != 0);
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
     systemState.autoMode = newAuto;
+    systemState.lastActivityMs = millis();
     xSemaphoreGive(stateMutex);
   }
   lastSyncedAutoMode = newAuto;
@@ -151,8 +181,11 @@ BLYNK_WRITE(VPIN_POWER_SAVE) {
   bool newSleep = (param.asInt() != 0);
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
     systemState.sleepEnabled = newSleep;
+    systemState.lastActivityMs = millis();
     xSemaphoreGive(stateMutex);
   }
+  lastSyncedSleepEnabled = newSleep;
+  syncSleepPending = false;
   safeLogf("[Blynk] V5 Power-Save -> %s\n", newSleep ? "ON" : "OFF");
 }
 
@@ -160,6 +193,7 @@ BLYNK_WRITE(VPIN_DRY_THRESHOLD) {
   int newThreshold = constrain(param.asInt(), DRY_THRESHOLD_MIN, DRY_THRESHOLD_MAX);
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
     systemState.dryThreshold = newThreshold;
+    systemState.lastActivityMs = millis();
     xSemaphoreGive(stateMutex);
   }
   safeLogf("[Blynk] V6 Dry Threshold -> %d%%\n", newThreshold);
@@ -174,6 +208,17 @@ static void TaskSensorRead(void *pvParameters) {
   const TickType_t intervalTicks = pdMS_TO_TICKS(SENSOR_READ_INTERVAL_MS);
 
   for (;;) {
+    bool sleepActive = false;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+      sleepActive = systemState.sleepInProgress;
+      xSemaphoreGive(stateMutex);
+    }
+    if (sleepActive) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      lastWakeTime = xTaskGetTickCount();
+      continue;
+    }
+
     int soilRaw = readSoilAdcAveraged();
     int soilPct = mapSoilPercent(soilRaw);
 
@@ -205,6 +250,7 @@ static void TaskSensorRead(void *pvParameters) {
           cooldownDone &&
           (sample.soilPercent < systemState.dryThreshold)) {
         shouldAutoWater = true;
+        systemState.lastActivityMs = nowMs;
       }
 
       xSemaphoreGive(stateMutex);
@@ -292,6 +338,10 @@ static void TaskWateringControl(void *pvParameters) {
           break;
       }
 
+      if (changed) {
+        systemState.lastActivityMs = millis();
+      }
+
       xSemaphoreGive(stateMutex);
     }
 
@@ -338,6 +388,37 @@ static void TaskBlynkWiFi(void *pvParameters) {
   }
 
   for (;;) {
+    bool sleepRequested = false;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+      sleepRequested = systemState.sleepInProgress;
+      xSemaphoreGive(stateMutex);
+    }
+
+    if (sleepRequested) {
+      if (blynkConfiguredClient && Blynk.connected()) {
+        Blynk.disconnect();
+      }
+      if (wifiConfigured) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+      }
+      wifiWasConnected = false;
+      blynkWasConnected = false;
+
+      xSemaphoreGive(netSleepAckSem);
+      xSemaphoreTake(netWakeSem, portMAX_DELAY);
+
+      if (wifiConfigured) {
+        WiFi.mode(WIFI_STA);
+        WiFi.setAutoReconnect(true);
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+        lastWifiAttemptMs = millis();
+        lastBlynkAttemptMs = 0;
+        safeLogf("[WiFi] Woke from Light Sleep. Reconnecting to '%s'...\n", WIFI_SSID);
+      }
+      continue;
+    }
+
     uint32_t nowMs = millis();
 
     // 1. Manage Wi-Fi connection & automatic reconnect (Module 7)
@@ -436,13 +517,15 @@ static void TaskBlynkWiFi(void *pvParameters) {
       }
     }
 
-    // 4. Sync local pump/auto state changes back to Blynk (e.g., auto-start, safety timeout, serial)
+    // 4. Sync local pump/auto/power-save state changes back to Blynk
     if (blynkConfiguredClient && Blynk.connected()) {
       bool pumpOn = lastSyncedPumpOn;
       bool autoMode = lastSyncedAutoMode;
+      bool sleepEnabled = lastSyncedSleepEnabled;
       if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
         pumpOn = systemState.pumpOn;
         autoMode = systemState.autoMode;
+        sleepEnabled = systemState.sleepEnabled;
         xSemaphoreGive(stateMutex);
       }
 
@@ -457,47 +540,187 @@ static void TaskBlynkWiFi(void *pvParameters) {
         lastSyncedAutoMode = autoMode;
         syncAutoPending = false;
       }
+
+      if (syncSleepPending || (sleepEnabled != lastSyncedSleepEnabled)) {
+        Blynk.virtualWrite(VPIN_POWER_SAVE, sleepEnabled ? 1 : 0);
+        lastSyncedSleepEnabled = sleepEnabled;
+        syncSleepPending = false;
+      }
     }
 
     // 5. Local Serial commands for debugging & offline verification
-    //    '1' = Manual Pump ON, '0' = Manual Pump OFF, 'a' = Toggle Auto, 's' = Status
+    //    '1' = Pump ON, '0' = Pump OFF, 'a' = Toggle Auto, 'p' = Toggle Power-Save, 's' = Status
     while (Serial.available() > 0) {
       char c = static_cast<char>(Serial.read());
       if (c == '1') {
+        recordUserActivity();
         sendPumpCommand(CMD_MANUAL_START, pdMS_TO_TICKS(50));
       } else if (c == '0') {
+        recordUserActivity();
         sendPumpCommand(CMD_MANUAL_STOP, pdMS_TO_TICKS(50));
       } else if (c == 'a' || c == 'A') {
         bool newAuto = true;
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
           systemState.autoMode = !systemState.autoMode;
+          systemState.lastActivityMs = millis();
           newAuto = systemState.autoMode;
           xSemaphoreGive(stateMutex);
         }
         syncAutoPending = true;
         safeLogf("[Serial] Auto Mode toggled -> %s\n", newAuto ? "ON" : "OFF");
+      } else if (c == 'p' || c == 'P') {
+        bool newSleep = false;
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+          systemState.sleepEnabled = !systemState.sleepEnabled;
+          systemState.lastActivityMs = millis();
+          newSleep = systemState.sleepEnabled;
+          xSemaphoreGive(stateMutex);
+        }
+        syncSleepPending = true;
+        safeLogf("[Serial] Power-Save Mode toggled -> %s\n", newSleep ? "ON" : "OFF");
       } else if (c == 's' || c == 'S') {
         bool pumpOn = false;
         bool autoMode = true;
         bool sleepEnabled = false;
         int threshold = DEFAULT_DRY_THRESHOLD;
+        uint32_t sleepCycles = 0;
+        uint32_t idleSec = 0;
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
           pumpOn = systemState.pumpOn;
           autoMode = systemState.autoMode;
           sleepEnabled = systemState.sleepEnabled;
           threshold = systemState.dryThreshold;
+          sleepCycles = systemState.sleepCycleCount;
+          idleSec = (millis() - systemState.lastActivityMs) / 1000;
           xSemaphoreGive(stateMutex);
         }
-        safeLogf("[Status] WiFi=%s | Blynk=%s | Pump=%s | Auto=%s | Sleep=%s | Thresh=%d%% | Heap=%u B\n",
+        safeLogf("[Status] WiFi=%s | Blynk=%s | Pump=%s | Auto=%s | Sleep=%s (cycles=%lu, idle=%lus/%ds) | Thresh=%d%% | Heap=%u B\n",
                  (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString().c_str() : "DISCONNECTED",
                  (blynkConfiguredClient && Blynk.connected()) ? "CONNECTED" : "DISCONNECTED",
                  pumpOn ? "ON" : "OFF",
                  autoMode ? "ON" : "OFF",
                  sleepEnabled ? "ON" : "OFF",
+                 static_cast<unsigned long>(sleepCycles),
+                 static_cast<unsigned long>(idleSec),
+                 POWER_IDLE_TIMEOUT_MS / 1000,
                  threshold,
                  ESP.getFreeHeap());
       }
     }
+  }
+}
+
+// ============================================================================
+// Task 4: Power Management / ESP32 Light Sleep (Module 8 - Core 1, Priority 1)
+// ============================================================================
+static void TaskPowerManager(void *pvParameters) {
+  (void)pvParameters;
+
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(POWER_CHECK_INTERVAL_MS));
+
+    bool eligible = false;
+    uint32_t nextCycle = 1;
+
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+      uint32_t nowMs = millis();
+      bool idleEnough = (nowMs - systemState.lastActivityMs) >= POWER_IDLE_TIMEOUT_MS;
+      bool cooldownDone = (systemState.lastWateringStopMs == 0) ||
+                          ((nowMs - systemState.lastWateringStopMs) >= WATERING_COOLDOWN_MS);
+      bool autoWaterDue = systemState.autoMode &&
+                          cooldownDone &&
+                          (systemState.latestSensor.timestampMs > 0) &&
+                          (systemState.latestSensor.soilPercent < systemState.dryThreshold);
+
+      if (systemState.sleepEnabled &&
+          !systemState.pumpOn &&
+          !systemState.sleepInProgress &&
+          idleEnough &&
+          !autoWaterDue &&
+          (uxQueueMessagesWaiting(pumpCmdQueue) == 0) &&
+          (xTimerIsTimerActive(wateringSafetyTimer) == pdFALSE)) {
+        eligible = true;
+        nextCycle = systemState.sleepCycleCount + 1;
+      }
+      xSemaphoreGive(stateMutex);
+    }
+
+    if (!eligible) {
+      continue;
+    }
+
+    // Drain any stale ack before initiating network pause handshake
+    xSemaphoreTake(netSleepAckSem, 0);
+
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+      systemState.sleepInProgress = true;
+      xSemaphoreGive(stateMutex);
+    } else {
+      continue;
+    }
+
+    bool netPaused = (xSemaphoreTake(netSleepAckSem, pdMS_TO_TICKS(NET_PAUSE_TIMEOUT_MS)) == pdTRUE);
+    if (netPaused) {
+      // Allow any in-flight DHT11 read (~25ms) to finish and TaskSensorRead to park
+      vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    bool safeToSleep = false;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+      safeToSleep = netPaused &&
+                    systemState.sleepEnabled &&
+                    !systemState.pumpOn &&
+                    (uxQueueMessagesWaiting(pumpCmdQueue) == 0) &&
+                    (xTimerIsTimerActive(wateringSafetyTimer) == pdFALSE);
+      if (!safeToSleep) {
+        systemState.sleepInProgress = false;
+        systemState.lastActivityMs = millis();
+      }
+      xSemaphoreGive(stateMutex);
+    }
+
+    if (!safeToSleep) {
+      if (netPaused) {
+        xSemaphoreGive(netWakeSem);
+      }
+      safeLogf("[Power] Sleep aborted (state changed or net pause timeout).\n");
+      continue;
+    }
+
+    // Re-assert Relay OFF before entering Light Sleep
+    setRelayHardware(false);
+    esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(LIGHT_SLEEP_DURATION_SEC) * 1000000ULL);
+
+    if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+      Serial.printf("[Power] Entering Light Sleep for %ds (cycle #%lu)...\n",
+                    LIGHT_SLEEP_DURATION_SEC,
+                    static_cast<unsigned long>(nextCycle));
+      Serial.flush();
+      xSemaphoreGive(serialMutex);
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    esp_err_t sleepErr = esp_light_sleep_start();
+    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+
+    uint32_t cycles = 0;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+      systemState.sleepInProgress = false;
+      systemState.lastActivityMs = millis();
+      if (sleepErr == ESP_OK) {
+        systemState.sleepCycleCount++;
+      }
+      cycles = systemState.sleepCycleCount;
+      xSemaphoreGive(stateMutex);
+    }
+
+    xSemaphoreGive(netWakeSem);
+
+    safeLogf("[Power] Woke from Light Sleep | Cause: %s | Err: %d | Cycles: %lu | Heap: %u B\n",
+             wakeupCauseToString(cause),
+             static_cast<int>(sleepErr),
+             static_cast<unsigned long>(cycles),
+             ESP.getFreeHeap());
   }
 }
 
@@ -522,6 +745,8 @@ void setup() {
   // Create Synchronization Primitives (Module 4)
   stateMutex = xSemaphoreCreateMutex();
   serialMutex = xSemaphoreCreateMutex();
+  netSleepAckSem = xSemaphoreCreateBinary();
+  netWakeSem = xSemaphoreCreateBinary();
 
   // Create Queues (Module 3)
   sensorQueue = xQueueCreate(SENSOR_QUEUE_LEN, sizeof(SensorData));
@@ -535,17 +760,20 @@ void setup() {
       nullptr,
       onWateringSafetyTimeout);
 
-  if (!stateMutex || !serialMutex || !sensorQueue || !pumpCmdQueue || !wateringSafetyTimer) {
+  if (!stateMutex || !serialMutex || !netSleepAckSem || !netWakeSem ||
+      !sensorQueue || !pumpCmdQueue || !wateringSafetyTimer) {
     Serial.println("[FATAL] Failed to allocate FreeRTOS resources!");
     while (true) {
       delay(1000);
     }
   }
 
-  safeLogf("\n=== Smart Plant Watering (Phase 3: Wi-Fi & Blynk IoT) ===\n");
-  safeLogf("Serial commands: '1' = Pump ON, '0' = Pump OFF, 'a' = Toggle Auto, 's' = Status\n");
+  systemState.lastActivityMs = millis();
 
-  // Create Dual-Core FreeRTOS Tasks (Modules 1, 2, 7, 9)
+  safeLogf("\n=== Smart Plant Watering (Phase 4: Light Sleep Power Management) ===\n");
+  safeLogf("Serial commands: '1' = Pump ON, '0' = Pump OFF, 'a' = Toggle Auto, 'p' = Toggle Power-Save, 's' = Status\n");
+
+  // Create Dual-Core FreeRTOS Tasks (Modules 1, 2, 7, 8, 9)
   xTaskCreatePinnedToCore(
       TaskWateringControl,
       "TaskWateringCtrl",
@@ -572,6 +800,15 @@ void setup() {
       TASK_BLYNK_PRIO,
       &taskBlynkHandle,
       CORE_NET);
+
+  xTaskCreatePinnedToCore(
+      TaskPowerManager,
+      "TaskPowerMgr",
+      TASK_POWER_STACK,
+      nullptr,
+      TASK_POWER_PRIO,
+      &taskPowerHandle,
+      CORE_APP);
 }
 
 void loop() {

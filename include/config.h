@@ -56,7 +56,7 @@
 #define VPIN_HUMIDITY         V2      // Double  0 - 100 (%)
 #define VPIN_PUMP_SWITCH      V3      // Integer 0 - 1 (Manual Pump Control)
 #define VPIN_AUTO_MODE        V4      // Integer 0 - 1 (Auto-Watering Mode)
-#define VPIN_POWER_SAVE       V5      // Integer 0 - 1 (Light Sleep Mode - Phase 4)
+#define VPIN_POWER_SAVE       V5      // Integer 0 - 1 (Light Sleep Mode)
 #define VPIN_DRY_THRESHOLD    V6      // Integer 10 - 80 (Dry Soil Threshold %)
 
 #define DRY_THRESHOLD_MIN     10
@@ -72,6 +72,10 @@
 #define WIFI_RECONNECT_INTERVAL_MS  10000  // Retry Wi-Fi connection every 10s if dropped
 #define BLYNK_RECONNECT_INTERVAL_MS 5000   // Retry Blynk connection every 5s when Wi-Fi is up
 #define BLYNK_CONNECT_TIMEOUT_MS    3000   // Non-blocking-friendly Blynk connect timeout
+#define POWER_IDLE_TIMEOUT_MS       20000  // Idle time (pump OFF, no activity) before Light Sleep
+#define LIGHT_SLEEP_DURATION_SEC    10     // Timer wakeup duration for ESP32 Light Sleep (seconds)
+#define POWER_CHECK_INTERVAL_MS     1000   // TaskPowerManager check period
+#define NET_PAUSE_TIMEOUT_MS        5000   // Max wait for TaskBlynkWiFi to pause Wi-Fi/Blynk
 
 // ============================================================================
 // FreeRTOS Task, Core & Queue Configuration
@@ -87,6 +91,9 @@
 
 #define TASK_BLYNK_STACK          8192   // Larger stack for Wi-Fi + Blynk TCP client
 #define TASK_BLYNK_PRIO           2
+
+#define TASK_POWER_STACK          4096
+#define TASK_POWER_PRIO           1      // Lowest priority on Core 1: idle power management
 
 #define SENSOR_QUEUE_LEN          5
 #define PUMP_CMD_QUEUE_LEN        10
