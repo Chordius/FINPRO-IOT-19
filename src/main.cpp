@@ -1,9 +1,13 @@
 #include <Arduino.h>
 #include <DHT.h>
 #include <stdarg.h>
+#include <string.h>
 
 #include "config.h"
 #include "system_types.h"
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
 
 // ============================================================================
 // Peripherals
@@ -11,7 +15,7 @@
 DHT dht(DHT_PIN, DHT_TYPE);
 
 // ============================================================================
-// FreeRTOS Handles (Modules 1 - 5)
+// FreeRTOS Handles (Modules 1 - 5, 7, 9)
 // ============================================================================
 static QueueHandle_t sensorQueue = nullptr;
 static QueueHandle_t pumpCmdQueue = nullptr;
@@ -21,7 +25,7 @@ static TimerHandle_t wateringSafetyTimer = nullptr;
 
 static TaskHandle_t taskSensorHandle = nullptr;
 static TaskHandle_t taskControlHandle = nullptr;
-static TaskHandle_t taskTelemetryHandle = nullptr;
+static TaskHandle_t taskBlynkHandle = nullptr;
 
 // Shared state (MUST only be accessed while holding stateMutex)
 static SystemState systemState = {
@@ -33,11 +37,17 @@ static SystemState systemState = {
   .latestSensor = {0, 0, 0.0f, 0.0f, false, 0}
 };
 
+// Tracked exclusively inside TaskBlynkWiFi (Core 0) to sync local state -> Blynk
+static volatile bool syncPumpPending = false;
+static volatile bool syncAutoPending = false;
+static bool lastSyncedPumpOn = false;
+static bool lastSyncedAutoMode = true;
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
 static void safeLogf(const char *fmt, ...) {
-  char buf[192];
+  char buf[224];
   va_list args;
   va_start(args, fmt);
   vsnprintf(buf, sizeof(buf), fmt, args);
@@ -80,6 +90,17 @@ static bool sendPumpCommand(PumpCommandType cmdType, TickType_t waitTicks = 0) {
   return xQueueSend(pumpCmdQueue, &cmd, waitTicks) == pdTRUE;
 }
 
+static bool hasWifiCredentials() {
+  return (strlen(WIFI_SSID) > 0) && (strcmp(WIFI_SSID, "YOUR_WIFI_SSID") != 0);
+}
+
+static bool hasBlynkCredentials() {
+  return (strlen(BLYNK_AUTH_TOKEN) > 0) &&
+         (strcmp(BLYNK_AUTH_TOKEN, "YOUR_BLYNK_AUTH_TOKEN") != 0) &&
+         (strlen(BLYNK_TEMPLATE_ID) > 0) &&
+         (strcmp(BLYNK_TEMPLATE_ID, "YOUR_TEMPLATE_ID") != 0);
+}
+
 // ============================================================================
 // Module 5: Software Timer Callback (Max Watering Duration Safety Cutoff)
 // ============================================================================
@@ -87,6 +108,61 @@ static void onWateringSafetyTimeout(TimerHandle_t xTimer) {
   (void)xTimer;
   // Never block inside a FreeRTOS timer callback; push timeout command to queue.
   sendPumpCommand(CMD_SAFETY_TIMEOUT, 0);
+}
+
+// ============================================================================
+// Module 9: Blynk IoT Callbacks (Executed inside Blynk.run() on Core 0)
+// ============================================================================
+BLYNK_CONNECTED() {
+  bool pumpOn = false;
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+    pumpOn = systemState.pumpOn;
+    xSemaphoreGive(stateMutex);
+  }
+
+  // Push actual hardware pump state so dashboard switch never drifts out of sync
+  Blynk.virtualWrite(VPIN_PUMP_SWITCH, pumpOn ? 1 : 0);
+  lastSyncedPumpOn = pumpOn;
+  syncPumpPending = false;
+
+  // Pull user-configured switches/sliders from Blynk Cloud if previously set
+  Blynk.syncVirtual(VPIN_AUTO_MODE, VPIN_POWER_SAVE, VPIN_DRY_THRESHOLD);
+  safeLogf("[Blynk] Connected to Blynk Cloud! Synced initial state.\n");
+}
+
+BLYNK_WRITE(VPIN_PUMP_SWITCH) {
+  int val = param.asInt();
+  safeLogf("[Blynk] V3 Pump Switch -> %s\n", val ? "ON" : "OFF");
+  sendPumpCommand(val != 0 ? CMD_MANUAL_START : CMD_MANUAL_STOP, pdMS_TO_TICKS(50));
+}
+
+BLYNK_WRITE(VPIN_AUTO_MODE) {
+  bool newAuto = (param.asInt() != 0);
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+    systemState.autoMode = newAuto;
+    xSemaphoreGive(stateMutex);
+  }
+  lastSyncedAutoMode = newAuto;
+  syncAutoPending = false;
+  safeLogf("[Blynk] V4 Auto Mode -> %s\n", newAuto ? "ON" : "OFF");
+}
+
+BLYNK_WRITE(VPIN_POWER_SAVE) {
+  bool newSleep = (param.asInt() != 0);
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+    systemState.sleepEnabled = newSleep;
+    xSemaphoreGive(stateMutex);
+  }
+  safeLogf("[Blynk] V5 Power-Save -> %s\n", newSleep ? "ON" : "OFF");
+}
+
+BLYNK_WRITE(VPIN_DRY_THRESHOLD) {
+  int newThreshold = constrain(param.asInt(), DRY_THRESHOLD_MIN, DRY_THRESHOLD_MAX);
+  if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+    systemState.dryThreshold = newThreshold;
+    xSemaphoreGive(stateMutex);
+  }
+  safeLogf("[Blynk] V6 Dry Threshold -> %d%%\n", newThreshold);
 }
 
 // ============================================================================
@@ -220,6 +296,7 @@ static void TaskWateringControl(void *pvParameters) {
     }
 
     if (changed) {
+      syncPumpPending = true;
       safeLogf("[Control] Pump %s | Reason: %s\n",
                newPumpState ? "ON" : "OFF",
                reason);
@@ -228,16 +305,84 @@ static void TaskWateringControl(void *pvParameters) {
 }
 
 // ============================================================================
-// Task 3: Core 0 Telemetry & Serial Command Handler
-// (Will be extended with Wi-Fi + Blynk in Phase 3)
+// Task 3: Wi-Fi, Blynk IoT Telemetry & Serial Handler (Core 0, Priority 2)
 // ============================================================================
-static void TaskTelemetryAndSerial(void *pvParameters) {
+static void TaskBlynkWiFi(void *pvParameters) {
   (void)pvParameters;
   SensorData data;
 
+  const bool wifiConfigured = hasWifiCredentials();
+  const bool blynkConfigured = hasBlynkCredentials();
+
+  bool wifiWasConnected = false;
+  bool blynkWasConnected = false;
+  bool blynkConfiguredClient = false;
+  uint32_t lastWifiAttemptMs = 0;
+  uint32_t lastBlynkAttemptMs = 0;
+
+  if (!wifiConfigured) {
+    safeLogf("[WiFi] Credentials not configured (copy include/secrets.example.h -> include/secrets.h). Running offline.\n");
+  } else {
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    lastWifiAttemptMs = millis();
+    safeLogf("[WiFi] Connecting to SSID '%s' on Core %d...\n", WIFI_SSID, xPortGetCoreID());
+
+    if (blynkConfigured) {
+      Blynk.config(BLYNK_AUTH_TOKEN);
+      blynkConfiguredClient = true;
+    } else {
+      safeLogf("[Blynk] Auth token / Template ID not configured. Blynk disabled.\n");
+    }
+  }
+
   for (;;) {
-    // 1. Consume latest sensor data from sensorQueue
-    if (xQueueReceive(sensorQueue, &data, pdMS_TO_TICKS(200)) == pdTRUE) {
+    uint32_t nowMs = millis();
+
+    // 1. Manage Wi-Fi connection & automatic reconnect (Module 7)
+    if (wifiConfigured) {
+      bool wifiConnected = (WiFi.status() == WL_CONNECTED);
+
+      if (wifiConnected && !wifiWasConnected) {
+        safeLogf("[WiFi] Connected! IP: %s | RSSI: %d dBm\n",
+                 WiFi.localIP().toString().c_str(),
+                 WiFi.RSSI());
+      } else if (!wifiConnected && wifiWasConnected) {
+        safeLogf("[WiFi] Disconnected! Scheduling reconnect...\n");
+      }
+      wifiWasConnected = wifiConnected;
+
+      if (!wifiConnected && (nowMs - lastWifiAttemptMs >= WIFI_RECONNECT_INTERVAL_MS)) {
+        lastWifiAttemptMs = nowMs;
+        safeLogf("[WiFi] Reconnecting to '%s'...\n", WIFI_SSID);
+        WiFi.disconnect(false);
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+      }
+
+      // 2. Manage Blynk connection & run event loop (Module 9)
+      if (blynkConfiguredClient && wifiConnected) {
+        if (Blynk.connected()) {
+          Blynk.run();
+          blynkWasConnected = true;
+        } else {
+          if (blynkWasConnected) {
+            safeLogf("[Blynk] Connection lost. Waiting to reconnect...\n");
+            blynkWasConnected = false;
+          }
+          if (nowMs - lastBlynkAttemptMs >= BLYNK_RECONNECT_INTERVAL_MS) {
+            lastBlynkAttemptMs = nowMs;
+            safeLogf("[Blynk] Connecting to Blynk Cloud...\n");
+            Blynk.connect(BLYNK_CONNECT_TIMEOUT_MS);
+          }
+        }
+      } else if (blynkWasConnected) {
+        blynkWasConnected = false;
+      }
+    }
+
+    // 3. Consume latest sensor data from sensorQueue and publish telemetry
+    if (xQueueReceive(sensorQueue, &data, pdMS_TO_TICKS(50)) == pdTRUE) {
       bool pumpOn = false;
       bool autoMode = true;
       int threshold = DEFAULT_DRY_THRESHOLD;
@@ -249,9 +394,27 @@ static void TaskTelemetryAndSerial(void *pvParameters) {
         xSemaphoreGive(stateMutex);
       }
 
+      if (blynkConfiguredClient && Blynk.connected()) {
+        Blynk.virtualWrite(VPIN_SOIL_MOISTURE, data.soilPercent);
+        if (data.dhtValid) {
+          Blynk.virtualWrite(VPIN_TEMPERATURE, data.temperatureC);
+          Blynk.virtualWrite(VPIN_HUMIDITY, data.humidity);
+        }
+      }
+
+      const char *netState = "OFFLINE";
+      if (wifiConfigured) {
+        if (WiFi.status() == WL_CONNECTED) {
+          netState = (blynkConfiguredClient && Blynk.connected()) ? "BLYNK" : "WIFI";
+        } else {
+          netState = "WIFI_WAIT";
+        }
+      }
+
       if (data.dhtValid) {
-        safeLogf("[Core %d] Soil: %d%% (raw %d) | Temp: %.1f C | Hum: %.1f%% | Pump: %s | Auto: %s (<%d%%) | Heap: %u B\n",
+        safeLogf("[Core %d][%s] Soil: %d%% (raw %d) | Temp: %.1f C | Hum: %.1f%% | Pump: %s | Auto: %s (<%d%%) | Heap: %u B\n",
                  xPortGetCoreID(),
+                 netState,
                  data.soilPercent,
                  data.soilRaw,
                  data.temperatureC,
@@ -261,8 +424,9 @@ static void TaskTelemetryAndSerial(void *pvParameters) {
                  threshold,
                  ESP.getFreeHeap());
       } else {
-        safeLogf("[Core %d] Soil: %d%% (raw %d) | DHT11: READ ERR | Pump: %s | Auto: %s (<%d%%) | Heap: %u B\n",
+        safeLogf("[Core %d][%s] Soil: %d%% (raw %d) | DHT11: READ ERR | Pump: %s | Auto: %s (<%d%%) | Heap: %u B\n",
                  xPortGetCoreID(),
+                 netState,
                  data.soilPercent,
                  data.soilRaw,
                  pumpOn ? "ON" : "OFF",
@@ -272,8 +436,31 @@ static void TaskTelemetryAndSerial(void *pvParameters) {
       }
     }
 
-    // 2. Local Serial test commands for Phase 2 verification
-    //    '1' = Manual Pump ON, '0' = Manual Pump OFF, 'a' = Toggle Auto Mode
+    // 4. Sync local pump/auto state changes back to Blynk (e.g., auto-start, safety timeout, serial)
+    if (blynkConfiguredClient && Blynk.connected()) {
+      bool pumpOn = lastSyncedPumpOn;
+      bool autoMode = lastSyncedAutoMode;
+      if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+        pumpOn = systemState.pumpOn;
+        autoMode = systemState.autoMode;
+        xSemaphoreGive(stateMutex);
+      }
+
+      if (syncPumpPending || (pumpOn != lastSyncedPumpOn)) {
+        Blynk.virtualWrite(VPIN_PUMP_SWITCH, pumpOn ? 1 : 0);
+        lastSyncedPumpOn = pumpOn;
+        syncPumpPending = false;
+      }
+
+      if (syncAutoPending || (autoMode != lastSyncedAutoMode)) {
+        Blynk.virtualWrite(VPIN_AUTO_MODE, autoMode ? 1 : 0);
+        lastSyncedAutoMode = autoMode;
+        syncAutoPending = false;
+      }
+    }
+
+    // 5. Local Serial commands for debugging & offline verification
+    //    '1' = Manual Pump ON, '0' = Manual Pump OFF, 'a' = Toggle Auto, 's' = Status
     while (Serial.available() > 0) {
       char c = static_cast<char>(Serial.read());
       if (c == '1') {
@@ -287,7 +474,28 @@ static void TaskTelemetryAndSerial(void *pvParameters) {
           newAuto = systemState.autoMode;
           xSemaphoreGive(stateMutex);
         }
+        syncAutoPending = true;
         safeLogf("[Serial] Auto Mode toggled -> %s\n", newAuto ? "ON" : "OFF");
+      } else if (c == 's' || c == 'S') {
+        bool pumpOn = false;
+        bool autoMode = true;
+        bool sleepEnabled = false;
+        int threshold = DEFAULT_DRY_THRESHOLD;
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+          pumpOn = systemState.pumpOn;
+          autoMode = systemState.autoMode;
+          sleepEnabled = systemState.sleepEnabled;
+          threshold = systemState.dryThreshold;
+          xSemaphoreGive(stateMutex);
+        }
+        safeLogf("[Status] WiFi=%s | Blynk=%s | Pump=%s | Auto=%s | Sleep=%s | Thresh=%d%% | Heap=%u B\n",
+                 (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString().c_str() : "DISCONNECTED",
+                 (blynkConfiguredClient && Blynk.connected()) ? "CONNECTED" : "DISCONNECTED",
+                 pumpOn ? "ON" : "OFF",
+                 autoMode ? "ON" : "OFF",
+                 sleepEnabled ? "ON" : "OFF",
+                 threshold,
+                 ESP.getFreeHeap());
       }
     }
   }
@@ -334,10 +542,10 @@ void setup() {
     }
   }
 
-  safeLogf("\n=== Smart Plant Watering (Phase 2: FreeRTOS Core) ===\n");
-  safeLogf("Serial commands: '1' = Pump ON, '0' = Pump OFF, 'a' = Toggle Auto\n");
+  safeLogf("\n=== Smart Plant Watering (Phase 3: Wi-Fi & Blynk IoT) ===\n");
+  safeLogf("Serial commands: '1' = Pump ON, '0' = Pump OFF, 'a' = Toggle Auto, 's' = Status\n");
 
-  // Create Dual-Core FreeRTOS Tasks (Modules 1 & 2)
+  // Create Dual-Core FreeRTOS Tasks (Modules 1, 2, 7, 9)
   xTaskCreatePinnedToCore(
       TaskWateringControl,
       "TaskWateringCtrl",
@@ -357,12 +565,12 @@ void setup() {
       CORE_APP);
 
   xTaskCreatePinnedToCore(
-      TaskTelemetryAndSerial,
-      "TaskTelemetry",
-      TASK_TELEMETRY_STACK,
+      TaskBlynkWiFi,
+      "TaskBlynkWiFi",
+      TASK_BLYNK_STACK,
       nullptr,
-      TASK_TELEMETRY_PRIO,
-      &taskTelemetryHandle,
+      TASK_BLYNK_PRIO,
+      &taskBlynkHandle,
       CORE_NET);
 }
 
